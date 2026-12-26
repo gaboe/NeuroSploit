@@ -13,6 +13,7 @@ pub mod adaptive;
 pub mod agents;
 pub mod assurance;
 pub mod authz_matrix;
+pub mod graphql_authz;
 pub mod attack_graph;
 pub mod attack_path;
 pub mod audit;
