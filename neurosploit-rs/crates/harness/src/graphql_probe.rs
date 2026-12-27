@@ -66,11 +66,17 @@ pub fn introspection_command(url: &str) -> String {
     )
 }
 
+/// The full GraphQL introspection request body: args, nested type/ofType and
+/// kind. The field-level authz pass (`graphql_authz`) parses exactly this shape.
+pub fn introspection_full_body() -> &'static str {
+    r#"{"query":"{ __schema { queryType { name } mutationType { name } subscriptionType { name } types { kind name description fields(includeDeprecated: true) { name description args { name type { name kind ofType { name kind } } } type { name kind ofType { name kind } } isDeprecated deprecationReason } inputFields { name type { name kind ofType { name kind } } } enumValues { name } possibleTypes { name } } directives { name description locations args { name type { name kind ofType { name kind } } } } } }"}"#
+}
+
 pub fn introspection_full_command(url: &str) -> String {
-    let query = r#"{"query":"{ __schema { queryType { name } mutationType { name } subscriptionType { name } types { kind name description fields(includeDeprecated: true) { name description args { name type { name kind ofType { name kind } } } type { name kind ofType { name kind } } isDeprecated deprecationReason } inputFields { name type { name kind ofType { name kind } } } enumValues { name } possibleTypes { name } } directives { name description locations args { name type { name kind ofType { name kind } } } } } }"}"#;
     format!(
         "curl -s -X POST -H 'Content-Type: application/json' -d '{}' '{}'",
-        query, url
+        introspection_full_body(),
+        url
     )
 }
 
