@@ -1861,6 +1861,88 @@ fn endpoints_from_recon(recon: &str, target: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The GraphQL endpoint for the field-level authz pass: the target itself when
+/// it already is a GraphQL URL, else the first graphql-looking endpoint recon surfaced.
+fn graphql_url(cfg: &RunConfig, recon: &str) -> Option<String> {
+    if cfg.target.contains("graphql") {
+        return Some(cfg.target.clone());
+    }
+    endpoints_from_recon(recon, &cfg.target)
+        .into_iter()
+        .map(|(_, u)| u)
+        .find(|u| u.contains("graphql"))
+}
+
+/// GraphQL object-level authorization (BOLA) sweep: introspect the schema, then
+/// have each identity request another identity's known object with the owner's
+/// id. A served object to a lower-tier identity is a cross-identity read. Reuses
+/// the REST matrix's reqwest seam; the deterministic verdict comes from
+/// `validation::apply`.
+async fn graphql_authz_pass(cfg: &RunConfig, recon: &str, tx: &Sender<String>) -> Vec<Finding> {
+    let mode = cfg.authz_matrix.as_deref().unwrap_or("auto").to_lowercase();
+    if mode == "off" {
+        return Vec::new();
+    }
+    let Some(path) = cfg.creds_file.as_deref() else { return Vec::new() };
+    let Some(creds) = crate::creds::Creds::load(std::path::Path::new(path)) else { return Vec::new() };
+    if !crate::graphql_authz::bola_ready(&creds) {
+        if mode == "on" {
+            let _ = tx
+                .send("graphql-authz: need 2+ identities with a known_id — nothing to cross-read".into())
+                .await;
+        }
+        return Vec::new();
+    }
+    let Some(url) = graphql_url(cfg, recon) else { return Vec::new() };
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(30))
+        .default_headers(default_scan_headers())
+        .user_agent(cfg.user_agent.clone().unwrap_or_else(default_user_agent))
+        .build()
+        .unwrap_or_default();
+    // Introspect as the highest identity, so a schema gated behind auth still resolves.
+    let mut intro_headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("Accept".to_string(), "application/json".to_string()),
+    ];
+    if let Some(line) = creds.highest_identity().and_then(|id| id.header_line()) {
+        if let Some((k, v)) = line.split_once(':') {
+            intro_headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    let intro = crate::authz_matrix::send_via(
+        &client,
+        "POST".into(),
+        url.clone(),
+        intro_headers,
+        crate::graphql_probe::introspection_full_body().to_string(),
+    )
+    .await;
+    if intro.status != 200 || intro.body.is_empty() {
+        if mode == "on" {
+            let _ = tx
+                .send(format!(
+                    "graphql-authz: introspection at {url} returned status {} — skipping field-level sweep",
+                    intro.status
+                ))
+                .await;
+        }
+        return Vec::new();
+    }
+    let _ = tx
+        .send(format!(
+            "🔐 graphql-authz: field-level BOLA sweep at {url} across {} identities",
+            creds.roles.len()
+        ))
+        .await;
+    const CAP: usize = 400;
+    crate::graphql_authz::run_pass(&intro.body, &url, &creds, &cfg.scope, CAP, |m, u, h, b| {
+        crate::authz_matrix::send_via(&client, m, u, h, b)
+    })
+    .await
+}
+
 /// The authorization-matrix pass: load the multi-identity creds, build the route
 /// inventory from recon, sweep every route against every identity, and return
 /// the confirmed/needs-review findings. Deterministic; no model calls.
@@ -3282,6 +3364,14 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
     if !mx.is_empty() {
         let _ = tx.send(format!("🔐 authz-matrix: {} finding(s) from the multi-identity sweep", mx.len())).await;
         findings.extend(mx);
+        findings = dedup_findings(findings);
+    }
+
+    // ---- 4b2. GraphQL field-level authz: object-level BOLA sweep -------
+    let gqlx = graphql_authz_pass(&cfg, &recon, &tx).await;
+    if !gqlx.is_empty() {
+        let _ = tx.send(format!("🔐 graphql-authz: {} finding(s) from the field-level sweep", gqlx.len())).await;
+        findings.extend(gqlx);
         findings = dedup_findings(findings);
     }
 
